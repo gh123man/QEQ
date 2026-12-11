@@ -13,7 +13,7 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "QEQHardware", path: "Sources/QEQHardware", exclude: ["LZ4/LICENSE"],
+            name: "QEQHardware", path: "Sources/QEQHardware", exclude: ["LZ4/LICENSE", "LZ4/README.md"],
             publicHeadersPath: "include", cSettings: [.unsafeFlags(["-fobjc-arc"])],
             linkerSettings: [.linkedFramework("IOUSBHost"), .linkedFramework("IOKit"), .linkedLibrary("z")]),
         .target(
@@ -30,7 +30,7 @@ let package = Package(
             path: "Sources/QEQAppSupport",
             linkerSettings: [.linkedFramework("CoreMIDI"), .linkedFramework("Metal")]
         ),
-        .executableTarget(name: "QEQDisplayBench", dependencies: ["QEQAppSupport"]),
+        .executableTarget(name: "QEQDisplayBench", dependencies: ["QEQAppSupport", "QEQHardware"]),
         .target(
             name: "DisplayReceiverTestSupport", dependencies: ["QEQHardware"],
             path: "Tests/DisplayReceiverSupport", exclude: ["README.md"], publicHeadersPath: "include",

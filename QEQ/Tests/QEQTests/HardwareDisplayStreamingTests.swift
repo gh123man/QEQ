@@ -16,7 +16,10 @@ private final class ReceiverPort: DisplayBulkPort, @unchecked Sendable {
         var holding = false
         var closed = false
     }
-    let state = OSAllocatedUnfairLock(initialState: State(handle: qeq_test_receiver_create()!))
+    let state: OSAllocatedUnfairLock<State>
+    init(width: UInt16 = 64, height: UInt16 = 32) {
+        state = OSAllocatedUnfairLock(initialState: State(handle: qeq_test_receiver_create_display(width, height)!))
+    }
     let waiting = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
     deinit { state.withLock { qeq_test_receiver_destroy($0.handle) } }
     func write(_ data: Data) throws {
@@ -102,6 +105,21 @@ private final class ReceiverPort: DisplayBulkPort, @unchecked Sendable {
     #expect(try recovered.send(changed))
 }
 
+@Test func settledSceneCanRepaintEveryTileWithoutResettingTheSession() throws {
+    let port = ReceiverPort()
+    let session = DisplayUSBSession(port: port, nonce: 91)
+    let caps = try session.negotiate()
+    let pixels = Data(repeating: 73, count: caps.width * caps.height * 2)
+    #expect(try session.send(pixels))
+    #expect(try !session.send(pixels))
+    #expect(try session.send(pixels, forceFull: true))
+    #expect(session.planner?.acknowledged == 2)
+    #expect(port.writes.filter { $0.kind == .begin }.last?.flags == 1)
+    #expect(port.writes.filter { $0.kind == .hello }.count == 1)
+    #expect(port.pixelCRC == DisplayWire.crc(pixels))
+    #expect(try !session.send(pixels))
+}
+
 @Test func nativeTilesUseLosslessLZ4AndRawFallbackAgainstFirmware() throws {
     let port = ReceiverPort()
     let session = DisplayUSBSession(port: ReceiverPort(), nonce: 12)
@@ -122,6 +140,36 @@ private final class ReceiverPort: DisplayBulkPort, @unchecked Sendable {
     _ = try link.send(noise)
     #expect(port.writes.dropFirst(start).filter { $0.kind == .tile }.allSatisfy { $0.payload[8] == 0 })
     #expect(port.pixelCRC == DisplayWire.crc(noise))
+}
+
+@Test func reusedHCEncoderProducesIndependentBlocksAfterCapacityFailure() throws {
+    let encoder = try #require(qeq_lz4_encoder_create())
+    defer { qeq_lz4_encoder_destroy(encoder) }
+    for iteration in 0..<24 {
+        let size = [512, 1024, 2048][iteration % 3]
+        let raw = Data((0..<size).map { UInt8(truncatingIfNeeded: ($0 % 73) * 17 + iteration) })
+        var output = Data(count: Int(qeq_lz4_compress_bound(Int32(size))))
+        let failed = raw.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { target in
+                qeq_lz4_encoder_compress(encoder, source.baseAddress, Int32(size), target.baseAddress, 1)
+            }
+        }
+        #expect(failed == 0)
+        let count = raw.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { target in
+                qeq_lz4_encoder_compress(
+                    encoder, source.baseAddress, Int32(size), target.baseAddress, Int32(target.count))
+            }
+        }
+        #expect(count > 0 && count < size)
+        var decoded = Data(count: size)
+        let restored = output.withUnsafeBytes { source in
+            decoded.withUnsafeMutableBytes { target in
+                qeq_lz4_decompress(source.baseAddress, count, target.baseAddress, Int32(size))
+            }
+        }
+        #expect(restored == size && decoded == raw)
+    }
 }
 
 @Test func nativeDisplayRejectsCorruptStaleAndOversizedMessages() throws {
@@ -227,6 +275,25 @@ private func eventually(_ predicate: @escaping @Sendable () -> Bool) async -> Bo
     #expect(second.writes.first { $0.kind == .begin }?.flags == 1)
 }
 
+@Test func identicalDisplayPixelsKeepTheUSBSessionAliveDuringSceneUpdates() async throws {
+    let port = ReceiverPort()
+    let renderer = CountingRenderer()
+    let worker = DisplayConnection(
+        label: "identical", makePort: { port }, makeRenderer: { _ in renderer }, onStatus: { _ in })
+    defer { worker.stop() }
+    worker.update(content(50))
+    worker.start()
+    #expect(await eventually { port.writes.contains { $0.kind == .commit } })
+    for step in 1...25 {
+        var updated = content(50)
+        updated.scene.roundVolumePosition = Double(step) / 25
+        worker.update(updated)
+        try await Task.sleep(for: .milliseconds(30))
+    }
+    #expect(port.writes.contains { $0.kind == .ping })
+    #expect(port.writes.filter { $0.kind == .commit }.count == 1)
+}
+
 @Test @MainActor func nativeDisplayDiscoveryLifecycleIsIdempotent() async {
     let service = HardwareDisplayService()
     service.start()
@@ -239,20 +306,185 @@ private func eventually(_ predicate: @escaping @Sendable () -> Bool) async -> Bo
     #expect(service.status.isEmpty)
 }
 
-@Test func metalRendererCachesUnchangedLayersAndNegotiatesOutput() throws {
+@Test func partialTilesPreservePixelsAcrossSparseChangesAndGridEdges() throws {
+    let port = ReceiverPort()
+    let session = DisplayUSBSession(port: port, nonce: 93)
+    let caps = try session.negotiate()
+    #expect(session.planner?.partialTiles == true)
+    var pixels = Data((0..<(caps.width * caps.height * 2)).map { UInt8(truncatingIfNeeded: $0 * 19) })
+    _ = try session.send(pixels)
+    for (index, points) in [[(5, 7)], [(31, 31), (32, 31), (63, 31)], [(10, 3), (12, 5)]].enumerated() {
+        let start = port.writes.count
+        for (x, y) in points { pixels[(y * caps.width + x) * 2] ^= 0x71 }
+        #expect(try session.send(pixels))
+        #expect(port.pixelCRC == DisplayWire.crc(pixels))
+        let tiles = port.writes.dropFirst(start).filter { $0.kind == .tile }
+        #expect(tiles.allSatisfy { $0.payload[9] == 1 })
+        #expect(tiles.reduce(0) { $0 + Int($1.payload[10]) + Int($1.payload[11]) * 256 } == [2, 66, 18][index])
+    }
+    #expect(try !session.send(pixels))
+}
+
+private final class LegacyReceiverPort: DisplayBulkPort {
+    let receiver = ReceiverPort()
+    var response: Data?
+    var handshakes: [UInt16] = []
+    func write(_ data: Data) throws {
+        var decoder = DisplayWire.Decoder()
+        let messages = try decoder.feed(Data(data.prefix(min(data.count, 28))))
+        if let first = messages.first, first.kind == .hello {
+            handshakes.append(first.flags)
+            if first.flags != 0 {
+                var payload = Data(repeating: 0, count: 32)
+                payload[0] = 1  // Original firmware rejects flags before it adopts the nonce.
+                response = DisplayWire.Message(kind: .ack, session: 0, payload: payload).encoded()
+                return
+            }
+        }
+        try receiver.write(data)
+    }
+    func read(timeout: TimeInterval) throws -> Data {
+        if let response {
+            self.response = nil
+            return response
+        }
+        return try receiver.read(timeout: timeout)
+    }
+    func close() { receiver.close() }
+}
+
+@Test func newSenderFallsBackToLegacyFirmwareWithoutPartialTiles() throws {
+    let port = LegacyReceiverPort()
+    let session = DisplayUSBSession(port: port, nonce: 94)
+    _ = try session.negotiate()
+    #expect(port.handshakes == [1, 0])
+    #expect(session.planner?.partialTiles == false)
+    var pixels = Data(repeating: 0, count: 4096)
+    _ = try session.send(pixels)
+    pixels[3] = 7
+    _ = try session.send(pixels)
+    #expect(port.receiver.writes.filter { $0.kind == .tile }.last?.payload[9] == 0)
+    #expect(port.receiver.pixelCRC == DisplayWire.crc(pixels))
+}
+
+@Test func metalPageTransitionsNeedOnlyAcknowledgedDeltas() throws {
     guard ProcessInfo.processInfo.environment["QEQ_HARDWARE_TESTS"] != "0" else { return }
-    let caps = HardwareDisplayCapabilities()
-    let renderer = try MetalHardwareDisplayRenderer(capabilities: caps)
-    var scene = HardwareDisplayScene(label: "Music", percent: 10, systemPercent: 40)
-    let first = try renderer.render(scene)
-    #expect(first.count == 240 * 240 * 2 && first[0] == 0 && first[1] == 0)
-    #expect(renderer.rasterizedLayers == 7)
-    #expect(try renderer.render(scene) == first)
-    #expect(renderer.rasterizedLayers == 7)
-    scene.percent = 11
-    #expect(try renderer.render(scene) != first)
-    #expect(renderer.rasterizedLayers == 8)
-    let landscape = try MetalHardwareDisplayRenderer(
-        capabilities: HardwareDisplayCapabilities(width: 320, height: 180, orientation: 1, shape: 0))
-    #expect(try landscape.render(scene).count == 320 * 180 * 2)
+    let port = ReceiverPort(width: 240, height: 240)
+    let session = DisplayUSBSession(port: port, nonce: 95)
+    let renderer = try MetalRoundDisplayRenderer(session.negotiate())
+    var scene = HardwareDisplayScene(label: "Music", percent: 65, systemPercent: 50)
+    let pages: [HardwareRoundScreen] = [
+        .home(Array(repeating: 50, count: 32)),
+        .menu(items: [.init("Music", iconKey: "music")], selected: 0),
+        .app(slider: false), .music(player: "Music", selected: 1, status: "Playing"),
+    ]
+    for index in 0..<60 {
+        scene.roundScreen = pages[(index / 9) % pages.count]  // Retarget before the prior transition settles.
+        scene.reduceMotion = index >= 40
+        let content = HardwareDisplayContent(scene: scene, icon: nil, iconKey: "music")
+        let pixels = try renderer.render(content, now: 1 + Double(index) / 30)
+        _ = try session.send(pixels)
+        #expect(port.pixelCRC == DisplayWire.crc(pixels))
+    }
+    #expect(port.writes.filter { $0.kind == .begin && $0.flags == 1 }.count == 1)
+}
+
+@Test func trimmedUpdatesRespectPartialCellsAtTheDisplayEdge() throws {
+    let port = ReceiverPort(width: 65, height: 33)
+    let session = DisplayUSBSession(port: port)
+    _ = try session.negotiate()
+    var pixels = Data(repeating: 0, count: 65 * 33 * 2)
+    _ = try session.send(pixels)
+    for (x, y) in [(64, 32), (64, 30), (63, 32), (0, 32)] {
+        pixels[(y * 65 + x) * 2] = 255
+        _ = try session.send(pixels)
+        #expect(port.pixelCRC == DisplayWire.crc(pixels))
+        let tile = try #require(port.writes.last { $0.kind == .tile })
+        #expect(tile.payload[10] == 2 && tile.payload[11] == 0)
+    }
+}
+
+private final class StaleRejectionPort: DisplayBulkPort {
+    let receiver = ReceiverPort()
+    var stale = true
+    func write(_ data: Data) throws { try receiver.write(data) }
+    func read(timeout: TimeInterval) throws -> Data {
+        if stale {
+            stale = false
+            var payload = Data(repeating: 0, count: 32)
+            payload[0] = 1
+            return DisplayWire.Message(kind: .ack, session: 999, payload: payload).encoded()
+        }
+        return try receiver.read(timeout: timeout)
+    }
+    func close() { receiver.close() }
+}
+
+@Test func staleRejectionCannotAdoptCapabilitiesFromAnAbandonedHandshake() throws {
+    let port = StaleRejectionPort()
+    let session = DisplayUSBSession(port: port, nonce: .max)
+    _ = try session.negotiate()
+    #expect(session.nonce == 1 && session.planner?.partialTiles == false)
+    let pixels = Data(repeating: 42, count: 4096)
+    #expect(try session.send(pixels))
+    #expect(port.receiver.pixelCRC == DisplayWire.crc(pixels))
+}
+
+@Test func batchingFallsBackToThePartialTileReceiver() throws {
+    let port = ReceiverPort()
+    let session = DisplayUSBSession(port: port, nonce: 70, requestRectangleBatches: true)
+    _ = try session.negotiate()
+    #expect(port.writes.filter { $0.kind == .hello }.map(\.flags) == [3, 1])
+    #expect(session.planner?.partialTiles == true && session.planner?.rectangleBatches == false)
+    let pixels = Data(repeating: 91, count: 4096)
+    #expect(try session.send(pixels))
+    #expect(port.pixelCRC == DisplayWire.crc(pixels))
+}
+
+@Test func batchingPreservesRectangleOrderAndOneAcknowledgedBaseline() throws {
+    var planner = DisplayFramePlanner(
+        capabilities: HardwareDisplayCapabilities(width: 64, height: 32, format: 1, orientation: 0, shape: 0),
+        session: 70, partialTiles: true, rectangleBatches: true)
+    let pixels = Data((0..<4096).map { UInt8(truncatingIfNeeded: $0 / 16) })
+    let first = try #require(try planner.prepare(pixels))
+    var decoder = DisplayWire.Decoder()
+    let messages = try decoder.feed(first.wire)
+    #expect(messages.map(\.kind) == [.begin, .rectangleBatch, .commit])
+    #expect(first.batches == 1 && first.tiles == 2 && messages[0].payload == Data([2, 0]))
+    let batch = messages[1].payload
+    #expect(batch.prefix(4) == Data([2, 1, 0, 16]))
+    #expect(batch[8..<24] == Data([0, 0, 0, 0, 32, 0, 32, 0, 32, 0, 0, 0, 32, 0, 32, 0]))
+    var decoded = Data(count: 4096)
+    let encoded = Data(batch.dropFirst(24))
+    let count = decoded.withUnsafeMutableBytes { target in
+        encoded.withUnsafeBytes { source in
+            qeq_lz4_decompress(source.baseAddress, Int32(source.count), target.baseAddress, Int32(target.count))
+        }
+    }
+    var expected = Data()
+    for column in [0, 64] {
+        for row in 0..<32 {
+            let offset = row * 128 + column
+            expected.append(pixels[offset..<(offset + 64)])
+        }
+    }
+    #expect(count == 4096 && decoded == expected)
+    #expect(planner.acknowledged == 0)
+    #expect(throws: DisplayWire.Failure.self) { try planner.prepare(pixels) }
+
+    var payload = Data(repeating: 0, count: 32)
+    payload[16] = 2
+    let bytes = UInt32(first.wire.count).littleEndian
+    withUnsafeBytes(of: bytes) { payload.replaceSubrange(20..<24, with: $0) }
+    try planner.accept(.init(kind: .ack, session: 70, frame: 1, base: 1, payload: payload))
+    #expect(planner.acknowledged == 1 && planner.baseline == pixels)
+
+    var changed = pixels
+    changed[0] ^= 1
+    changed[64] ^= 1
+    let second = try #require(try planner.prepare(changed))
+    let delta = try decoder.feed(second.wire)
+    #expect(delta.map(\.kind) == [.begin, .rectangleBatch, .commit])
+    #expect(delta[1].base == 1 && delta[1].payload.prefix(4) == Data([2, 0, 4, 0]))
+    #expect(delta[1].payload.suffix(4) == Data([changed[0], changed[1], changed[64], changed[65]]))
 }
